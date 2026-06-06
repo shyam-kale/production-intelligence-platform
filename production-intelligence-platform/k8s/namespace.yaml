@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: production-intelligence
+  labels:
+    name: production-intelligence
+    environment: production

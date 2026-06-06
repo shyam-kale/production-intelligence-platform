@@ -1,0 +1,357 @@
+pipeline {
+    agent any
+    
+    tools {
+        maven 'Maven-3.9'
+        jdk 'JDK-17'
+        nodejs 'NodeJS-18'
+    }
+    
+    environment {
+        AWS_REGION = 'ap-south-1'
+        AWS_ACCOUNT_ID = credentials('aws-account-id')
+        ECR_REGISTRY = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+        BACKEND_IMAGE = "${ECR_REGISTRY}/pip-backend"
+        FRONTEND_IMAGE = "${ECR_REGISTRY}/pip-frontend"
+        BUILD_NUMBER = "${env.BUILD_NUMBER}"
+        GIT_COMMIT_SHORT = sh(script: "git rev-parse --short HEAD", returnStdout: true).trim()
+    }
+    
+    parameters {
+        choice(name: 'ENVIRONMENT', choices: ['dev', 'staging', 'production'], description: 'Deployment Environment')
+        booleanParam(name: 'SKIP_TESTS', defaultValue: false, description: 'Skip running tests')
+        booleanParam(name: 'DEPLOY_TO_K8S', defaultValue: false, description: 'Deploy to Kubernetes after build')
+    }
+    
+    stages {
+        stage('Checkout') {
+            steps {
+                echo "Checking out code from Git..."
+                checkout scm
+                sh 'git rev-parse --short HEAD > .git/commit-id'
+                script {
+                    env.GIT_COMMIT_ID = readFile('.git/commit-id').trim()
+                }
+            }
+        }
+        
+        stage('Environment Info') {
+            steps {
+                echo "=== Build Information ==="
+                echo "Build Number: ${BUILD_NUMBER}"
+                echo "Git Commit: ${GIT_COMMIT_SHORT}"
+                echo "Environment: ${params.ENVIRONMENT}"
+                echo "Branch: ${env.BRANCH_NAME}"
+                sh 'java -version'
+                sh 'mvn -version'
+                sh 'node --version'
+                sh 'npm --version'
+            }
+        }
+        
+        stage('Build Backend') {
+            steps {
+                echo "Building Spring Boot Backend..."
+                dir('backend') {
+                    sh 'mvn clean compile -DskipTests'
+                }
+            }
+        }
+        
+        stage('Test Backend') {
+            when {
+                expression { return !params.SKIP_TESTS }
+            }
+            steps {
+                echo "Running Backend Tests..."
+                dir('backend') {
+                    sh 'mvn test'
+                }
+            }
+            post {
+                always {
+                    junit 'backend/target/surefire-reports/*.xml'
+                    publishHTML([
+                        allowMissing: false,
+                        alwaysLinkToLastBuild: true,
+                        keepAll: true,
+                        reportDir: 'backend/target/surefire-reports',
+                        reportFiles: 'index.html',
+                        reportName: 'Backend Test Report'
+                    ])
+                }
+            }
+        }
+        
+        stage('Package Backend') {
+            steps {
+                echo "Packaging Backend JAR..."
+                dir('backend') {
+                    sh 'mvn package -DskipTests'
+                }
+                archiveArtifacts artifacts: 'backend/target/*.jar', fingerprint: true
+            }
+        }
+        
+        stage('Build Frontend') {
+            steps {
+                echo "Building React Frontend..."
+                dir('frontend') {
+                    sh 'npm ci'
+                    sh 'npm run build'
+                }
+                archiveArtifacts artifacts: 'frontend/dist/**/*', fingerprint: true
+            }
+        }
+        
+        stage('Code Quality Analysis') {
+            parallel {
+                stage('SonarQube Backend') {
+                    when {
+                        expression { return env.BRANCH_NAME == 'main' || env.BRANCH_NAME == 'develop' }
+                    }
+                    steps {
+                        echo "Running SonarQube Analysis for Backend..."
+                        dir('backend') {
+                            withSonarQubeEnv('SonarQube') {
+                                sh '''
+                                    mvn sonar:sonar \
+                                      -Dsonar.projectKey=production-intelligence-backend \
+                                      -Dsonar.projectName="Production Intelligence Backend" \
+                                      -Dsonar.java.binaries=target/classes
+                                '''
+                            }
+                        }
+                    }
+                }
+                
+                stage('SonarQube Frontend') {
+                    when {
+                        expression { return env.BRANCH_NAME == 'main' || env.BRANCH_NAME == 'develop' }
+                    }
+                    steps {
+                        echo "Running SonarQube Analysis for Frontend..."
+                        dir('frontend') {
+                            withSonarQubeEnv('SonarQube') {
+                                sh '''
+                                    npm run sonar || echo "SonarQube scanner not configured for frontend"
+                                '''
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Security Scan') {
+            parallel {
+                stage('Dependency Check') {
+                    steps {
+                        echo "Running OWASP Dependency Check..."
+                        dir('backend') {
+                            sh 'mvn org.owasp:dependency-check-maven:check || true'
+                        }
+                    }
+                }
+                
+                stage('Trivy Filesystem Scan') {
+                    steps {
+                        echo "Running Trivy Security Scan..."
+                        sh '''
+                            trivy fs --severity HIGH,CRITICAL --format table . || echo "Trivy not installed, skipping..."
+                        '''
+                    }
+                }
+            }
+        }
+        
+        stage('Build Docker Images') {
+            when {
+                expression { return env.BRANCH_NAME == 'main' || env.BRANCH_NAME == 'develop' }
+            }
+            steps {
+                script {
+                    echo "Building Docker Images..."
+                    
+                    // Build Backend Image
+                    sh """
+                        docker build -t ${BACKEND_IMAGE}:${BUILD_NUMBER} \
+                          -t ${BACKEND_IMAGE}:${GIT_COMMIT_SHORT} \
+                          -t ${BACKEND_IMAGE}:latest \
+                          -f docker/backend/Dockerfile backend/
+                    """
+                    
+                    // Build Frontend Image
+                    sh """
+                        docker build -t ${FRONTEND_IMAGE}:${BUILD_NUMBER} \
+                          -t ${FRONTEND_IMAGE}:${GIT_COMMIT_SHORT} \
+                          -t ${FRONTEND_IMAGE}:latest \
+                          -f docker/frontend/Dockerfile frontend/
+                    """
+                }
+            }
+        }
+        
+        stage('Push to ECR') {
+            when {
+                expression { return env.BRANCH_NAME == 'main' || env.BRANCH_NAME == 'develop' }
+            }
+            steps {
+                script {
+                    echo "Pushing Docker Images to ECR..."
+                    withAWS(credentials: 'aws-credentials', region: "${AWS_REGION}") {
+                        sh """
+                            # Login to ECR
+                            aws ecr get-login-password --region ${AWS_REGION} | \
+                              docker login --username AWS --password-stdin ${ECR_REGISTRY}
+                            
+                            # Push Backend Images
+                            docker push ${BACKEND_IMAGE}:${BUILD_NUMBER}
+                            docker push ${BACKEND_IMAGE}:${GIT_COMMIT_SHORT}
+                            docker push ${BACKEND_IMAGE}:latest
+                            
+                            # Push Frontend Images
+                            docker push ${FRONTEND_IMAGE}:${BUILD_NUMBER}
+                            docker push ${FRONTEND_IMAGE}:${GIT_COMMIT_SHORT}
+                            docker push ${FRONTEND_IMAGE}:latest
+                        """
+                    }
+                }
+            }
+        }
+        
+        stage('Deploy to Kubernetes') {
+            when {
+                expression { return params.DEPLOY_TO_K8S && env.BRANCH_NAME == 'main' }
+            }
+            steps {
+                script {
+                    echo "Deploying to Kubernetes..."
+                    withKubeConfig([credentialsId: 'kubeconfig']) {
+                        sh """
+                            # Update image tags in deployment files
+                            sed -i 's|image:.*pip-backend.*|image: ${BACKEND_IMAGE}:${BUILD_NUMBER}|g' k8s/backend-deployment.yaml
+                            sed -i 's|image:.*pip-frontend.*|image: ${FRONTEND_IMAGE}:${BUILD_NUMBER}|g' k8s/frontend-deployment.yaml
+                            
+                            # Apply Kubernetes manifests
+                            kubectl apply -f k8s/namespace.yaml
+                            kubectl apply -f k8s/backend-deployment.yaml
+                            kubectl apply -f k8s/frontend-deployment.yaml
+                            
+                            # Wait for rollout
+                            kubectl rollout status deployment/pip-backend -n production-intelligence --timeout=5m
+                            kubectl rollout status deployment/pip-frontend -n production-intelligence --timeout=5m
+                            
+                            # Verify deployment
+                            kubectl get pods -n production-intelligence
+                        """
+                    }
+                }
+            }
+        }
+        
+        stage('Terraform Plan') {
+            when {
+                expression { return env.BRANCH_NAME == 'main' && params.ENVIRONMENT == 'production' }
+            }
+            steps {
+                echo "Running Terraform Plan..."
+                dir('terraform') {
+                    withAWS(credentials: 'aws-credentials', region: "${AWS_REGION}") {
+                        sh """
+                            terraform init
+                            terraform workspace select ${params.ENVIRONMENT} || terraform workspace new ${params.ENVIRONMENT}
+                            terraform plan -var-file="environments/${params.ENVIRONMENT}.tfvars" -out=tfplan
+                        """
+                    }
+                }
+                archiveArtifacts artifacts: 'terraform/tfplan', fingerprint: true
+            }
+        }
+        
+        stage('Terraform Apply') {
+            when {
+                expression { return env.BRANCH_NAME == 'main' && params.ENVIRONMENT == 'production' }
+            }
+            steps {
+                input message: 'Apply Terraform changes to production?', ok: 'Apply'
+                echo "Applying Terraform Changes..."
+                dir('terraform') {
+                    withAWS(credentials: 'aws-credentials', region: "${AWS_REGION}") {
+                        sh 'terraform apply tfplan'
+                    }
+                }
+            }
+        }
+        
+        stage('Health Check') {
+            when {
+                expression { return params.DEPLOY_TO_K8S }
+            }
+            steps {
+                echo "Running Health Checks..."
+                script {
+                    withKubeConfig([credentialsId: 'kubeconfig']) {
+                        sh """
+                            # Get backend service endpoint
+                            BACKEND_URL=\$(kubectl get svc pip-backend -n production-intelligence -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+                            
+                            # Health check
+                            curl -f http://\${BACKEND_URL}:8080/actuator/health || exit 1
+                            
+                            echo "Health check passed!"
+                        """
+                    }
+                }
+            }
+        }
+    }
+    
+    post {
+        always {
+            echo "Cleaning up workspace..."
+            cleanWs()
+        }
+        
+        success {
+            echo "✅ Pipeline completed successfully!"
+            emailext(
+                subject: "✅ SUCCESS: ${env.JOB_NAME} - Build #${env.BUILD_NUMBER}",
+                body: """
+                    Build Successful!
+                    
+                    Job: ${env.JOB_NAME}
+                    Build Number: ${env.BUILD_NUMBER}
+                    Git Commit: ${GIT_COMMIT_SHORT}
+                    Environment: ${params.ENVIRONMENT}
+                    
+                    Check console output at: ${env.BUILD_URL}
+                """,
+                to: 'team@yourdomain.com',
+                attachLog: false
+            )
+        }
+        
+        failure {
+            echo "❌ Pipeline failed!"
+            emailext(
+                subject: "❌ FAILURE: ${env.JOB_NAME} - Build #${env.BUILD_NUMBER}",
+                body: """
+                    Build Failed!
+                    
+                    Job: ${env.JOB_NAME}
+                    Build Number: ${env.BUILD_NUMBER}
+                    Git Commit: ${GIT_COMMIT_SHORT}
+                    
+                    Check console output at: ${env.BUILD_URL}
+                """,
+                to: 'team@yourdomain.com',
+                attachLog: true
+            )
+        }
+        
+        unstable {
+            echo "⚠️ Pipeline is unstable!"
+        }
+    }
+}

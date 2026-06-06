@@ -1,0 +1,92 @@
+version: '3.9'
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: pip-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:-pip_password}
+      MYSQL_DATABASE: ${DB_NAME:-pip_db}
+      MYSQL_USER: ${DB_USERNAME:-pip_user}
+      MYSQL_PASSWORD: ${DB_PASSWORD:-pip_password}
+    ports:
+      - "${DB_PORT:-3306}:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    networks:
+      - pip-network
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${DB_PASSWORD:-pip_password}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: ../docker/backend/Dockerfile
+    container_name: pip-backend
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_NAME: ${DB_NAME:-pip_db}
+      DB_USERNAME: ${DB_USERNAME:-pip_user}
+      DB_PASSWORD: ${DB_PASSWORD:-pip_password}
+      JWT_SECRET: ${JWT_SECRET:-local-dev-secret-key-change-in-production-32chars}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      S3_BUCKET: ${S3_BUCKET:-production-intelligence-reports}
+      CW_LOG_GROUP: ${CW_LOG_GROUP:-/production-intelligence/app}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      SERVER_PORT: ${SERVER_PORT:-8080}
+      INCIDENT_ERROR_RATE: ${INCIDENT_ERROR_RATE:-5.0}
+      INCIDENT_LATENCY_MS: ${INCIDENT_LATENCY_MS:-2000}
+      INCIDENT_CPU: ${INCIDENT_CPU:-85.0}
+      INCIDENT_MEMORY: ${INCIDENT_MEMORY:-90.0}
+    ports:
+      - "${SERVER_PORT:-8080}:8080"
+    volumes:
+      - ./logs:/app/logs
+    networks:
+      - pip-network
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/actuator/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: ../docker/frontend/Dockerfile
+    container_name: pip-frontend
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "80:80"
+    networks:
+      - pip-network
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:80/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+networks:
+  pip-network:
+    driver: bridge
+
+volumes:
+  mysql_data:
+    driver: local
